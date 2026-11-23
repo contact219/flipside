@@ -37,7 +37,7 @@ export function exportZip(bits: 16 | 24): Blob {
     }
     if (item.slices.length > 1) {
       item.slices.forEach((_, i) => {
-        const [a, b] = sliceBounds(item.slices, item.bodyLen, i);
+        const [a, b] = sliceBounds(item.slices, item.full[0].length, i);
         files.push({
           name: `${dir}/slices/${item.name}_slice_${String(i + 1).padStart(2, '0')}.wav`,
           data: encodeWav(cut(item.full, a, b, item.sr), item.sr, bits),

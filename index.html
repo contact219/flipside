@@ -30,6 +30,7 @@
       <button id="btnOpen" class="btn">Open a song</button>
       <input id="fileInput" type="file" accept="audio/*,.wav,.mp3,.flac,.ogg,.m4a,.aiff,.aif" hidden />
       <input id="drumInput" type="file" accept="audio/*,.wav,.mp3,.flac,.ogg,.m4a,.aiff,.aif" hidden />
+      <input id="corpusInput" type="file" accept="audio/*,.wav,.mp3,.flac,.ogg,.m4a,.aiff,.aif" hidden />
     </header>
 
     <main id="empty" class="empty">
@@ -67,6 +68,8 @@
         <canvas id="smpWave" class="wave smp" aria-label="Your sample. Click a slice to hear it."></canvas>
         <div class="lcd-head">
           <span id="sampleRead"></span>
+          <span class="grow"></span>
+          <span id="meter" class="meter" hidden><span class="meter-bar"><i></i></span><span id="meterText"></span></span>
         </div>
       </section>
 
@@ -76,11 +79,26 @@
           <button id="modeSample" aria-pressed="true">Sample</button>
           <button id="modeFlip" aria-pressed="false">Flip</button>
         </div>
-        <label class="check"><input type="checkbox" data-key="loop" /> Loop</label>
+        <label class="check"><input type="checkbox" data-doc="loop" /> Loop</label>
+        <div class="seg" role="group" aria-label="History">
+          <button id="btnUndo" title="Undo (Ctrl+Z)">Undo</button>
+          <button id="btnRedo" title="Redo (Ctrl+Shift+Z)">Redo</button>
+        </div>
+        <div class="seg" role="group" aria-label="Compare two versions">
+          <button id="slotA" title="Store this version as A. Once stored, click to go back to it. Shift-click stores again.">A</button>
+          <button id="slotB" title="Store this version as B. Once stored, click to go back to it. Shift-click stores again.">B</button>
+        </div>
         <span class="grow"></span>
-        <button id="btnSurprise" class="btn dice" title="Pick a section, stems, pitch, chops and filters at random">
-          Surprise me
-        </button>
+        <label class="num seed"><span>Seed</span><input id="seed" type="number" min="0" step="1" title="Type a seed and press Enter to rebuild that exact roll" /></label>
+        <label class="num"><span>Dice</span>
+          <select data-set="wild" aria-label="How far the dice go">
+            <option value="0.2">Subtle</option>
+            <option value="0.5">Bold</option>
+            <option value="0.9">Unrecognizable</option>
+          </select>
+        </label>
+        <button id="btnEvolve" class="btn" title="Nudge everything a little for a variation of this sample">Evolve</button>
+        <button id="btnSurprise" class="btn dice" title="Build a whole new sample at random">Surprise me</button>
       </section>
 
       <div class="modules">
@@ -91,18 +109,19 @@
             <button id="btnSplitAi" class="btn hot">Split with AI</button>
             <button id="btnSplit" class="btn">Quick split</button>
           </div>
+          <label class="check" id="sixWrap"><input type="checkbox" id="sixStems" /> Six stems: adds guitar and piano</label>
           <progress id="splitProg" max="1" value="0" hidden></progress>
           <div id="stemRows" class="stems" hidden></div>
         </section>
 
-        <section class="mod">
-          <h3>Pitch and speed</h3>
-          <label class="fader"><span>Pitch</span><input type="range" data-key="semis" min="-24" max="24" step="1" /><output></output></label>
-          <label class="fader"><span>Fine tune</span><input type="range" data-key="cents" min="-50" max="50" step="1" /><output></output></label>
-          <label class="fader"><span>Speed</span><input type="range" data-key="tempo" data-scale="0.01" min="50" max="200" step="0.1" /><output></output></label>
-          <label class="check"><input type="checkbox" data-key="linked" /> Pitch follows speed, like a turntable</label>
-          <label class="check"><input type="checkbox" data-key="reverse" /> Reverse</label>
-          <button id="btnPitchReset" class="btn small">Reset pitch and speed</button>
+        <section class="mod fxmod">
+          <h3>Effects</h3>
+          <div id="fxTabs" class="tabs" role="tablist" aria-label="Which part the effects apply to"></div>
+          <p id="fxNote" class="note"></p>
+          <div id="fxList" class="blocks"></div>
+          <label class="num wide"><span>Add an effect</span>
+            <select id="fxAdd"></select>
+          </label>
         </section>
 
         <section class="mod">
@@ -113,7 +132,7 @@
             <button id="bpmDouble" class="btn small" title="Double the song tempo">×2</button>
           </div>
           <div class="pair">
-            <label class="num"><span>Your drums</span><input id="targetBpm" type="number" data-key="targetBpm" min="30" max="300" step="0.1" /></label>
+            <label class="num"><span>Your drums</span><input id="targetBpm" type="number" data-set="targetBpm" min="30" max="300" step="0.1" /></label>
             <button id="btnTap" class="btn small">Tap</button>
             <button id="btnDrum" class="btn small">Load drum loop</button>
           </div>
@@ -123,7 +142,7 @@
           </div>
           <div class="pair">
             <button id="btnFit" class="btn">Fit selection to</button>
-            <select data-key="bars" aria-label="Bars">
+            <select data-set="bars" aria-label="Bars">
               <option value="1">1 bar</option>
               <option value="2">2 bars</option>
               <option value="4">4 bars</option>
@@ -152,22 +171,15 @@
             <button id="btnHalf" class="btn small" title="Halve the selection">Half</button>
             <button id="btnDouble" class="btn small" title="Double the selection">Double</button>
           </div>
-          <label class="check"><input type="checkbox" data-key="snap" /> Snap selection to beats</label>
+          <label class="check"><input type="checkbox" data-set="snap" /> Snap selection to beats</label>
         </section>
 
         <section class="mod">
-          <h3>Filters and finish</h3>
-          <label class="fader"><span>High-pass</span><input type="range" data-key="hp" data-log="20,8000" min="0" max="1000" /><output></output></label>
-          <label class="fader"><span>Low-pass</span><input type="range" data-key="lp" data-log="200,20000" min="0" max="1000" /><output></output></label>
-          <label class="fader"><span>Resonance</span><input type="range" data-key="res" min="0" max="24" step="0.5" /><output></output></label>
-          <label class="fader"><span>Drive</span><input type="range" data-key="drive" data-scale="0.01" min="0" max="100" /><output></output></label>
-          <label class="fader"><span>Lo-fi</span><input type="range" data-key="crush" data-scale="0.01" min="0" max="100" /><output></output></label>
-          <label class="fader"><span>Reverb</span><input type="range" data-key="reverb" data-scale="0.01" min="0" max="100" /><output></output></label>
-          <label class="fader"><span>Fade in</span><input type="range" data-key="fadeIn" min="0" max="500" step="5" /><output></output></label>
-          <label class="fader"><span>Fade out</span><input type="range" data-key="fadeOut" min="0" max="500" step="5" /><output></output></label>
-          <label class="fader"><span>Level</span><input type="range" data-key="gain" min="-18" max="12" step="0.5" /><output></output></label>
-          <label class="check"><input type="checkbox" data-key="normalize" /> Normalize loudness</label>
-          <button id="btnFxReset" class="btn small">Reset filters</button>
+          <h3>Finish</h3>
+          <label class="fader"><span>Level</span><input type="range" data-doc="gain" min="-18" max="12" step="0.5" /><output></output></label>
+          <label class="fader"><span>Fade in</span><input type="range" data-doc="fadeIn" min="0" max="500" step="5" /><output></output></label>
+          <label class="fader"><span>Fade out</span><input type="range" data-doc="fadeOut" min="0" max="500" step="5" /><output></output></label>
+          <label class="check"><input type="checkbox" data-doc="normalize" /> Normalize loudness</label>
         </section>
       </div>
 
@@ -175,24 +187,48 @@
         <h3>Chop</h3>
         <div class="chop-ctl">
           <label class="num"><span>Cut</span>
-            <select data-key="chopMode">
+            <select data-doc="chopMode">
               <option value="equal">Into equal slices</option>
               <option value="transient">At the hits</option>
               <option value="beat">On every beat</option>
               <option value="manual">By hand</option>
             </select>
           </label>
-          <label class="fader"><span>Slices</span><input type="range" data-key="chopCount" min="2" max="64" step="1" /><output></output></label>
-          <span id="padNote" class="note">Click a pad or press its key to hear a slice. Drag a marker on the sample to move a cut.</span>
+          <label class="fader"><span>Slices</span><input type="range" data-doc="chopCount" min="2" max="64" step="1" /><output></output></label>
+          <span id="padNote" class="note">Click a pad or press its key to hear and select a slice. Drag a marker on the sample to move a cut.</span>
         </div>
         <div id="pads" class="pads"></div>
+        <div id="sliceEd" class="slice-ed" hidden>
+          <div class="chop-ctl">
+            <strong id="sliceTitle" class="sub"></strong>
+            <span class="grow"></span>
+            <button id="sliceReset" class="btn small">Reset this slice</button>
+            <button id="sliceClose" class="btn small">Done</button>
+          </div>
+          <div class="slice-grid">
+            <label class="fader"><span>Pitch</span><input type="range" data-sl="semis" min="-12" max="12" step="1" /><output></output></label>
+            <label class="fader"><span>Length</span><input type="range" data-sl="length" data-log="0.5,2" min="0" max="1000" /><output></output></label>
+            <label class="fader"><span>Level</span><input type="range" data-sl="gain" min="-24" max="6" step="0.5" /><output></output></label>
+            <label class="fader"><span>Repeat</span><input type="range" data-sl="repeat" min="1" max="8" step="1" /><output></output></label>
+            <label class="check"><input type="checkbox" data-sl="reverse" /> Reverse</label>
+            <label class="check"><input type="checkbox" data-sl="mute" /> Mute</label>
+          </div>
+        </div>
         <div class="chop-ctl">
-          <strong class="sub">Flip order</strong>
+          <strong class="sub">Flip</strong>
+          <label class="num"><span>Play the slices</span>
+            <select data-doc="flipMode">
+              <option value="order">In the order of the chips</option>
+              <option value="groove">On the hits of the drum loop</option>
+            </select>
+          </label>
+          <label class="check" id="ringWrap"><input type="checkbox" data-doc="ring" /> Let slices ring over each other</label>
           <button id="btnShuffle" class="btn small">Shuffle</button>
+          <button id="btnSmart" class="btn small" title="Each slice is followed by one that sounds like what came next in the original">Smart shuffle</button>
           <button id="btnRevOrder" class="btn small">Backwards</button>
           <button id="btnResetOrder" class="btn small">Original order</button>
-          <span id="orderNote" class="note">Drag the chips to rearrange, then play Flip.</span>
         </div>
+        <p id="orderNote" class="note">Drag the chips to rearrange, then play Flip.</p>
         <div id="order" class="order"></div>
       </section>
 

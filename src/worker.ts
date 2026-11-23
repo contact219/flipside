@@ -1,98 +1,74 @@
-import { beatPhase, detectBpm, detectKey, monoMix, onsetEnvelope } from './dsp/analysis';
+import { beatPhase, detectBpm, detectChords, detectKey, findOnsets, monoMix, onsetEnvelope } from './dsp/analysis';
 import { separate } from './dsp/stems';
-import { pitchTime } from './dsp/stretch';
+import { W, clearCache, render } from './render';
 
 const post = (msg: unknown, transfer: Transferable[] = []) =>
   (self as unknown as { postMessage(m: unknown, t: Transferable[]): void }).postMessage(msg, transfer);
 
-let songL: Float32Array | null = null;
-let songR: Float32Array | null = null;
-let songSr = 48000;
-
-interface RenderJob {
-  L: Float32Array;
-  R: Float32Array;
-  sr: number;
-  semis: number;
-  tempo: number;
-  linked: boolean;
-  reverse: boolean;
-  crush: number;
-  fadeIn: number;
-  fadeOut: number;
-  normalize: boolean;
-  normGain?: number;
-}
-
-function render(d: RenderJob) {
-  let chs: Float32Array[] = [d.L, d.R];
-  if (d.reverse) chs.forEach((c) => c.reverse());
-  chs = pitchTime(chs, d.sr, d.semis, d.tempo, d.linked);
-  const n = chs[0].length;
-
-  if (d.crush > 0) {
-    const hold = 1 + Math.floor(d.crush * d.crush * 11);
-    const levels = Math.pow(2, 16 - d.crush * 10.5) / 2;
-    for (const c of chs) {
-      let held = 0;
-      for (let i = 0; i < n; i++) {
-        if (i % hold === 0) held = Math.round(c[i] * levels) / levels;
-        c[i] = held;
-      }
-    }
-  }
-
-  let normGain = 1;
-  if (d.normGain !== undefined) normGain = d.normGain;
-  else if (d.normalize) {
-    let peak = 0;
-    for (const c of chs) for (let i = 0; i < n; i++) peak = Math.max(peak, Math.abs(c[i]));
-    if (peak > 1e-4) normGain = 0.94 / peak;
-  }
-  if (normGain !== 1) for (const c of chs) for (let i = 0; i < n; i++) c[i] *= normGain;
-
-  // short de-click at both ends, plus any fade the user asked for
-  const click = Math.round(d.sr * 0.0015);
-  const fi = Math.min(n >> 1, Math.max(click, Math.round((d.fadeIn / 1000) * d.sr)));
-  const fo = Math.min(n >> 1, Math.max(click, Math.round((d.fadeOut / 1000) * d.sr)));
-  for (const c of chs) {
-    for (let i = 0; i < fi; i++) c[i] *= 0.5 - 0.5 * Math.cos((Math.PI * i) / fi);
-    for (let i = 0; i < fo; i++) c[n - 1 - i] *= 0.5 - 0.5 * Math.cos((Math.PI * i) / fo);
-  }
-  return { L: chs[0], R: chs[1], normGain };
-}
-
-function analyze(L: Float32Array, R: Float32Array, sr: number, wantKey: boolean) {
+function analyzeSong(bpmOverride?: number) {
+  const [L, R] = W.song!;
   const mono = monoMix(L, R);
-  const e = onsetEnvelope(mono, sr);
-  const bpm = detectBpm(e.env, e.rate);
+  const e = onsetEnvelope(mono, W.sr);
+  const bpm = bpmOverride ?? detectBpm(e.env, e.rate);
   const ph = beatPhase(e, bpm);
-  const key = wantKey ? detectKey(mono, sr) : '';
-  return { bpm, key, ...ph, env: e.env, rate: e.rate, offset: e.offset };
+  const key = detectKey(mono, W.sr);
+  const chords = detectChords(mono, W.sr, bpm, ph.barOffset);
+  W.chords = chords;
+  return { bpm, key, ...ph, env: e.env, rate: e.rate, offset: e.offset, chords };
 }
 
-self.onmessage = (ev: MessageEvent) => {
+self.onmessage = async (ev: MessageEvent) => {
   const { id, op, data } = ev.data;
   try {
+    let result: unknown = true;
+    const transfer: Transferable[] = [];
     if (op === 'load') {
-      songL = data.L;
-      songR = data.R;
-      songSr = data.sr;
-      post({ id, ok: true, result: true });
+      W.song = [data.L, data.R];
+      W.sr = data.sr;
+      W.songVer++;
+      W.stems = null;
+      W.stemVer++;
+      clearCache();
     } else if (op === 'analyze') {
-      const r = data.L ? analyze(data.L, data.R, data.sr, false) : analyze(songL!, songR!, songSr, true);
-      post({ id, ok: true, result: r }, [r.env.buffer]);
+      const r = analyzeSong();
+      result = r;
+      transfer.push(r.env.buffer);
+    } else if (op === 'chords') {
+      // the song tempo was corrected by hand: redo the chord grid
+      const mono = monoMix(W.song![0], W.song![1]);
+      W.chords = detectChords(mono, W.sr, data.bpm, data.barOffset);
+      result = W.chords;
+    } else if (op === 'analyzeLoop') {
+      const mono = monoMix(data.L, data.R);
+      const e = onsetEnvelope(mono, data.sr);
+      const bpm = detectBpm(e.env, e.rate);
+      const hits = findOnsets(e, 0.06, 0.12).map((o) => ({ t: o.t, s: o.s }));
+      W.drum = [data.L, data.R];
+      W.drumVer++;
+      result = { bpm, hits };
     } else if (op === 'stems') {
-      const r = separate(songL!, songR!, songSr, (p) => post({ id, progress: p }));
-      const t = [r.drums, r.bass, r.vocals, r.other].flatMap((s) => [s[0].buffer, s[1].buffer]);
-      post({ id, ok: true, result: r }, t);
+      const r = separate(W.song![0], W.song![1], W.sr, (p) => post({ id, progress: p }));
+      W.stems = { drums: r.drums, bass: r.bass, vocals: r.vocals, other: r.other };
+      W.stemVer++;
+      result = { names: ['drums', 'bass', 'vocals', 'other'], mono: r.mono };
+    } else if (op === 'setStems') {
+      W.stems = data.stems;
+      W.stemVer++;
+    } else if (op === 'setCorpus') {
+      W.corpus = [data.L, data.R];
+      W.corpusVer++;
+    } else if (op === 'setAiUrl') {
+      W.aiUrl = data.url;
     } else if (op === 'render') {
-      const r = render(data);
-      post({ id, ok: true, result: r }, [r.L.buffer, r.R.buffer]);
+      const r = await render(data);
+      result = r;
+      transfer.push(r.L.buffer, r.R.buffer);
     } else {
-      post({ id, ok: false, error: `unknown op ${op}` });
+      throw new Error(`unknown op ${op}`);
     }
+    post({ id, ok: true, result }, transfer);
   } catch (err) {
-    post({ id, ok: false, error: String(err) });
+    post({ id, ok: false, error: err instanceof Error ? err.message : String(err) });
+    if (err instanceof Error) console.error('[worker]', op, err.stack);
   }
 };

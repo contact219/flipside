@@ -1,18 +1,24 @@
+import { buildChain, buildTabs, setTarget } from './chainui';
 import { crate, exportZip, uniqueName } from './crate';
 import { makeDemo } from './demo';
 import {
+  D,
   P,
   S,
-  aiStatus,
+  aiCheck,
   beatLen,
   bounce,
+  canRedo,
+  canUndo,
+  changed,
+  chainFor,
   ctx,
   effBpm,
-  effSemis,
   emit,
   findLoop,
   fitBars,
   keyNow,
+  loadCorpus,
   loadDrums,
   loadFile,
   loadStereo,
@@ -22,18 +28,22 @@ import {
   playSlice,
   playhead,
   previewItem,
-  recomputeSlices,
-  scheduleRender,
+  redo,
   setLoopLive,
   setRegion,
+  setSongBpm,
+  sliceFx,
+  slot,
+  slots,
+  smartShuffle,
   splitStems,
   status,
   stop,
-  updateFx,
+  undo,
 } from './engine';
-import { surprise } from './random';
-import { DEFAULTS, STEMS, STEM_LABEL } from './state';
-import type { Params } from './state';
+import { evolve, surprise } from './random';
+import { SLICE_DEFAULT, STEM_LABEL, sliceIsPlain } from './state';
+import type { Doc, SliceFx } from './state';
 import { SampleView, SourceView } from './waves';
 
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -42,14 +52,13 @@ const clock = (t: number) => {
   const m = Math.floor(t / 60);
   return `${m}:${(t - m * 60).toFixed(2).padStart(5, '0')}`;
 };
-const hz = (v: number) => (v >= 1000 ? `${(v / 1000).toFixed(1)} kHz` : `${Math.round(v)} Hz`);
 const signed = (v: number, unit: string, digits = 0) => `${v > 0 ? '+' : ''}${v.toFixed(digits)} ${unit}`;
 
 /* ---------- what kind of device is this ---------- */
 const ua = navigator.userAgent;
 /** iPhone or iPad (an iPad says it is a Mac, but a Mac has no touch screen) */
 const isIOS = /iPhone|iPad|iPod/.test(ua) || (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
-/** phone or tablet: no local AI stem server, no file drag and drop, no keyboard */
+/** phone or tablet: no local AI helper, no file drag and drop, no keyboard */
 const isMobile = isIOS || /Android/.test(ua);
 const isStandalone =
   matchMedia('(display-mode: standalone)').matches || (navigator as { standalone?: boolean }).standalone === true;
@@ -58,111 +67,81 @@ document.documentElement.classList.toggle('mobile', isMobile);
 const srcView = new SourceView($<HTMLCanvasElement>('srcWave'));
 const smpView = new SampleView($<HTMLCanvasElement>('smpWave'));
 
-/* ---------- generic control binding ---------- */
-type Kind = 'render' | 'fx' | 'chop' | 'none';
-const KIND: Partial<Record<keyof Params, Kind>> = {
-  semis: 'render',
-  cents: 'render',
-  tempo: 'render',
-  linked: 'render',
-  reverse: 'render',
-  crush: 'render',
-  fadeIn: 'render',
-  fadeOut: 'render',
-  normalize: 'render',
-  hp: 'fx',
-  lp: 'fx',
-  res: 'fx',
-  drive: 'fx',
-  reverb: 'fx',
-  gain: 'fx',
-  chopMode: 'chop',
-  chopCount: 'chop',
-};
-const pct = (v: number) => `${Math.round(v * 100)}%`;
-const FMT: Partial<Record<keyof Params, (v: number) => string>> = {
-  semis: (v) => (P.linked ? signed(effSemis(), 'st', 1) : signed(v, 'st')),
-  cents: (v) => signed(v, 'ct'),
-  tempo: (v) => `${(v * 100).toFixed(1)}%`,
-  hp: (v) => (v <= 21 ? 'Off' : hz(v)),
-  lp: (v) => (v >= 19800 ? 'Off' : hz(v)),
-  res: (v) => `${v.toFixed(1)} dB`,
-  drive: pct,
-  crush: pct,
-  reverb: pct,
+/* ---------- simple controls bound to the sample (data-doc) or to settings (data-set) ---------- */
+type Ctl = HTMLInputElement | HTMLSelectElement;
+const docCtls = [...document.querySelectorAll<Ctl>('[data-doc]')];
+const setCtls = [...document.querySelectorAll<Ctl>('[data-set]')];
+const DOC_FMT: Record<string, (v: number) => string> = {
+  gain: (v) => signed(v, 'dB', 1),
   fadeIn: (v) => `${v} ms`,
   fadeOut: (v) => `${v} ms`,
-  gain: (v) => signed(v, 'dB', 1),
   chopCount: (v) => String(v),
 };
+const DOC_DEFAULT: Partial<Doc> = { gain: 0, fadeIn: 0, fadeOut: 0, chopCount: 8 };
 
-type Ctl = HTMLInputElement | HTMLSelectElement;
-const ctls = [...document.querySelectorAll<Ctl>('[data-key]')];
-
-function readEl(el: Ctl): number | boolean | string {
+function readCtl(el: Ctl): number | boolean | string {
   if (el instanceof HTMLInputElement && el.type === 'checkbox') return el.checked;
-  if (el.dataset.key === 'chopMode') return el.value;
-  const v = parseFloat(el.value);
-  if (el.dataset.log) {
-    const [a, b] = el.dataset.log.split(',').map(Number);
-    return a * Math.pow(b / a, v / 1000);
-  }
-  return v * (el.dataset.scale ? parseFloat(el.dataset.scale) : 1);
+  if (el instanceof HTMLSelectElement && isNaN(+el.value)) return el.value;
+  return parseFloat(el.value);
 }
-
-function writeEl(el: Ctl) {
-  const key = el.dataset.key as keyof Params;
-  const v = P[key];
-  if (el instanceof HTMLInputElement && el.type === 'checkbox') {
-    el.checked = v as boolean;
-    return;
-  }
-  let shown: string;
-  if (typeof v === 'string') shown = v;
-  else if (el.dataset.log) {
-    const [a, b] = el.dataset.log.split(',').map(Number);
-    shown = String(Math.round((1000 * Math.log((v as number) / a)) / Math.log(b / a)));
-  } else {
-    const raw = (v as number) / (el.dataset.scale ? parseFloat(el.dataset.scale) : 1);
-    shown = String(Math.round(raw * 1000) / 1000);
-  }
-  if (document.activeElement !== el || el.type === 'range') el.value = shown;
+function writeCtl(el: Ctl, v: unknown, fmt?: (v: number) => string) {
+  if (el instanceof HTMLInputElement && el.type === 'checkbox') el.checked = !!v;
+  else if (document.activeElement !== el || el.type === 'range') el.value = String(v);
   const out = el.parentElement?.querySelector('output');
-  const f = FMT[key];
-  if (out && f) out.textContent = f(v as number);
+  if (out && fmt) out.textContent = fmt(v as number);
 }
 
-function apply(key: keyof Params, val: number | boolean | string) {
-  if (typeof val === 'number' && !isFinite(val)) return;
-  (P as any)[key] = val;
-  if (key === 'targetBpm') S.targetTouched = true;
-  if (key === 'chopCount' && P.chopMode === 'manual') P.chopMode = 'equal';
-  const kind = KIND[key];
-  if (kind === 'render') scheduleRender();
-  else if (kind === 'fx') updateFx();
-  else if (kind === 'chop') recomputeSlices(key === 'chopMode' && val !== 'manual');
-  else if (key === 'loop') setLoopLive();
-  else if (key === 'targetBpm' && S.playing && S.refMode === 'click') play();
-  refresh();
-}
-
-for (const el of ctls) {
-  const key = el.dataset.key as keyof Params;
-  el.addEventListener(el instanceof HTMLSelectElement || el.type === 'checkbox' ? 'change' : 'input', () =>
-    apply(key, readEl(el)),
-  );
+for (const el of docCtls) {
+  const key = el.dataset.doc as keyof Doc;
+  el.addEventListener(el instanceof HTMLSelectElement || el.type === 'checkbox' ? 'change' : 'input', () => {
+    const v = readCtl(el);
+    if (typeof v === 'number' && !isFinite(v)) return;
+    (D as any)[key] = v;
+    if (key === 'chopCount' && D.chopMode === 'manual') D.chopMode = 'equal';
+    if (key === 'chopMode' || key === 'chopCount') {
+      D.sliceFx = {};
+      S.selSlice = -1;
+    }
+    if (key === 'flipMode' || key === 'ring') {
+      if (key === 'flipMode' && v === 'groove' && !S.drum) status('No drum loop loaded, so the slices play on an eighth-note grid at your drum tempo.');
+      if (S.playing && S.playMode === 'flip') play('flip');
+      emit('history');
+    }
+    if (key === 'loop') setLoopLive();
+    changed();
+    refresh();
+  });
   if (el instanceof HTMLInputElement && el.type === 'range') {
     if (!isMobile) el.title = 'Double-click to reset';
-    el.addEventListener('dblclick', () => apply(key, DEFAULTS[key]));
+    el.addEventListener('dblclick', () => {
+      if (key in DOC_DEFAULT) {
+        (D as any)[key] = DOC_DEFAULT[key];
+        changed();
+        refresh();
+      }
+    });
   }
+}
+for (const el of setCtls) {
+  const key = el.dataset.set as keyof typeof P;
+  el.addEventListener(el instanceof HTMLSelectElement || el.type === 'checkbox' ? 'change' : 'input', () => {
+    const v = readCtl(el);
+    if (typeof v === 'number' && !isFinite(v)) return;
+    (P as any)[key] = v;
+    if (key === 'targetBpm') {
+      S.targetTouched = true;
+      if (S.playing && S.refMode === 'click') play();
+      if (D.flipMode === 'groove' && !S.drum && S.playing && S.playMode === 'flip') play('flip');
+    }
+    refresh();
+  });
 }
 
 /* ---------- readouts ---------- */
 function refresh() {
-  ctls.forEach(writeEl);
-  const semis = ctls.find((c) => c.dataset.key === 'semis') as HTMLInputElement;
-  const cents = ctls.find((c) => c.dataset.key === 'cents') as HTMLInputElement;
-  semis.disabled = cents.disabled = P.linked;
+  for (const el of docCtls) writeCtl(el, D[el.dataset.doc as keyof Doc], DOC_FMT[el.dataset.doc!]);
+  for (const el of setCtls) writeCtl(el, P[el.dataset.set as keyof typeof P]);
+  $('ringWrap').hidden = D.flipMode !== 'groove';
 
   const src = S.source;
   const an = S.analysis;
@@ -174,28 +153,43 @@ function refresh() {
   const sb = $<HTMLInputElement>('songBpm');
   if (document.activeElement !== sb) sb.value = an ? String(an.bpm) : '';
 
-  const len = P.end - P.start;
+  const len = D.end - D.start;
   const T = beatLen();
   const beats = T ? len / T : 0;
   const beatTxt = T ? `   ${Number.isInteger(+beats.toFixed(2)) ? beats.toFixed(0) : beats.toFixed(2)} beats` : '';
-  $('regionRead').textContent = `Selection ${clock(P.start)} to ${clock(P.end)}   ${len.toFixed(2)} s${beatTxt}`;
+  $('regionRead').textContent = `Selection ${clock(D.start)} to ${clock(D.end)}   ${len.toFixed(2)} s${beatTxt}`;
 
-  const r = S.rendered;
+  const r = S.result;
   if (r) {
-    const parts = [`Sample ${(r[0].length / ctx.sampleRate).toFixed(2)} s`];
+    const parts = [`Sample ${(r.L.length / ctx.sampleRate).toFixed(2)} s`];
     if (an?.bpm) parts.push(`${effBpm().toFixed(1)} BPM`);
     if (an?.key) parts.push(keyNow());
-    parts.push(`${S.slices.length} slices`);
+    parts.push(`${r.slices.length} slices`);
+    if (S.rendering) parts.push('updating…');
     $('sampleRead').textContent = parts.join('   ');
   } else $('sampleRead').textContent = 'Building the sample…';
+  const m = r?.meter;
+  $('meter').hidden = !m;
+  if (m) {
+    const pct = Math.round(m.changed * 100);
+    ($('meter').querySelector('i') as HTMLElement).style.width = `${pct}%`;
+    $('meterText').textContent = `Changed ${pct}%`;
+    $('meter').title = `How far this is from the original section. Tone ${Math.round(m.timbre * 100)}%, harmony ${Math.round(m.harmony * 100)}%, rhythm ${Math.round(m.rhythm * 100)}% different.`;
+  }
 
   $('modeSample').setAttribute('aria-pressed', String(S.playMode === 'sample'));
   $('modeFlip').setAttribute('aria-pressed', String(S.playMode === 'flip'));
   $('btnPlay').textContent = S.playing ? 'Stop' : 'Play';
   $<HTMLSelectElement>('refMode').value = S.refMode;
   $('drumName').textContent = S.drum
-    ? `${S.drum.name} at ${S.drum.bpm} BPM`
+    ? `${S.drum.name} at ${S.drum.bpm} BPM, ${S.drum.hits.length} hits`
     : 'Type your drum tempo, tap it, or load the drum loop itself.';
+  const seedEl = $<HTMLInputElement>('seed');
+  if (document.activeElement !== seedEl) seedEl.value = String(D.seed);
+  $<HTMLButtonElement>('btnUndo').disabled = !canUndo();
+  $<HTMLButtonElement>('btnRedo').disabled = !canRedo();
+  $('slotA').setAttribute('aria-pressed', String(!!slots[0]));
+  $('slotB').setAttribute('aria-pressed', String(!!slots[1]));
 
   const nameEl = $<HTMLInputElement>('crateName');
   if (!nameTouched && document.activeElement !== nameEl) nameEl.value = defaultName();
@@ -212,28 +206,29 @@ function defaultName(): string {
 }
 
 /* ---------- stems ---------- */
-let ai: 'ready' | 'loading' | 'off' = 'off';
 async function checkAi() {
-  // The AI splitter is a program on a computer. A phone has none, and asking would only
+  // The AI helper is a program on a computer. A phone has none, and asking would only
   // make the browser show a "look for devices on your network" prompt.
   if (isMobile) return;
-  const was = ai;
-  ai = await aiStatus();
-  if (ai !== was) buildStems();
-  if (ai === 'loading') setTimeout(checkAi, 2000);
+  const was = S.ai.state;
+  const now = await aiCheck();
+  if (now !== was) buildStems();
+  if (now === 'loading') setTimeout(checkAi, 2000);
 }
 function buildStems() {
   const rows = $('stemRows');
   const aiBtn = $<HTMLButtonElement>('btnSplitAi');
   const quickBtn = $<HTMLButtonElement>('btnSplit');
+  const ai = S.ai.state;
   quickBtn.hidden = S.splitting;
   aiBtn.hidden = S.splitting || isMobile;
+  $('sixWrap').hidden = S.splitting || isMobile || ai !== 'ready';
   quickBtn.classList.toggle('hot', isMobile);
   aiBtn.disabled = ai !== 'ready';
-  aiBtn.textContent = ai === 'loading' ? 'AI model loading…' : S.stems && S.stemKind === 'ai' ? 'Split with AI again' : 'Split with AI';
-  quickBtn.textContent = S.stems && S.stemKind === 'quick' ? 'Quick split again' : 'Quick split';
+  aiBtn.textContent = ai === 'loading' ? 'AI model loading…' : S.stemNames && S.stemKind === 'ai' ? 'Split with AI again' : 'Split with AI';
+  quickBtn.textContent = S.stemNames && S.stemKind === 'quick' ? 'Quick split again' : 'Quick split';
   $('splitProg').hidden = !S.splitting;
-  rows.hidden = !S.stems;
+  rows.hidden = !S.stemNames;
   const mins = S.source ? Math.max(1, Math.round((S.source.duration * 1.2) / 60)) : 1;
   const note = $('stemNote');
   if (S.splitting) {
@@ -243,68 +238,144 @@ function buildStems() {
         : 'Splitting. A full song can take up to a minute.';
     return;
   }
-  if (!S.stems) {
+  if (!S.stemNames) {
     note.textContent = isMobile
       ? 'Pull the song apart into drums, bass, vocals and everything else, then sample only the parts you want. A full song can take a minute or two on a phone. The cleaner AI split needs Flipside on a computer.'
       : ai === 'off'
-        ? 'Pull the song apart into drums, bass, vocals and everything else. The AI splitter is not running, so only the quick split is available. To switch it on, run ai_stems.bat (Windows) or ai_stems.command (Mac) from the Flipside folder.'
+        ? 'Pull the song apart into drums, bass, vocals and everything else. The AI helper is not running, so only the quick split is available. To switch it on, run ai_stems.bat (Windows) or ai_stems.command (Mac) from the Flipside folder.'
         : `Pull the song apart into drums, bass, vocals and everything else. AI gives clean stems and takes about ${mins} minute${mins > 1 ? 's' : ''} for this song. Quick is rougher and takes seconds.`;
     return;
   }
   note.textContent =
     S.stemKind === 'ai'
-      ? 'AI stems (Demucs). Switch stems off or balance them. The sample is built from what is left on.'
+      ? 'AI stems (Demucs). Switch stems off, balance them, or give one its own effects.'
       : S.stemsMono
         ? 'Quick stems. This file is mono, so the vocal stem is empty: the quick split finds vocals by their stereo position. The AI split does not have that limit.'
-        : 'Quick stems. Switch stems off or balance them. The sample is built from what is left on.';
-  rows.innerHTML = STEMS.map(
-    (s) => `<div class="stem ${S.stemOn[s] ? '' : 'off'}" style="--c:var(--stem-${s})">
-      <button data-stem="${s}" aria-pressed="${S.stemOn[s]}" aria-label="${STEM_LABEL[s]} on or off"></button>
-      <span>${STEM_LABEL[s]}</span>
-      <input type="range" data-stemgain="${s}" min="0" max="150" value="${Math.round(S.stemGain[s] * 100)}" aria-label="${STEM_LABEL[s]} level" />
-    </div>`,
-  ).join('');
+        : 'Quick stems. Switch stems off, balance them, or give one its own effects.';
+  rows.innerHTML = S.stemNames
+    .map((s) => {
+      const n = chainFor(s).filter((b) => b.on).length;
+      return `<div class="stem ${D.stemOn[s] ? '' : 'off'}" style="--c:var(--stem-${s})">
+      <button data-stem="${s}" aria-pressed="${D.stemOn[s]}" aria-label="${STEM_LABEL[s] ?? s} on or off"></button>
+      <span>${STEM_LABEL[s] ?? s}</span>
+      <input type="range" data-stemgain="${s}" min="0" max="150" value="${Math.round((D.stemGain[s] ?? 1) * 100)}" aria-label="${STEM_LABEL[s] ?? s} level" />
+      <button class="btn small fxlink" data-stemfx="${s}">Effects${n ? ` (${n})` : ''}</button>
+    </div>`;
+    })
+    .join('');
 }
 $('stemRows').addEventListener('click', (e) => {
+  const fx = (e.target as HTMLElement).closest<HTMLElement>('[data-stemfx]');
+  if (fx) {
+    setTarget(fx.dataset.stemfx!);
+    document.querySelector('.fxmod')?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+    return;
+  }
   const b = (e.target as HTMLElement).closest<HTMLElement>('[data-stem]');
   if (!b) return;
-  const s = b.dataset.stem as (typeof STEMS)[number];
-  S.stemOn[s] = !S.stemOn[s];
+  const s = b.dataset.stem!;
+  D.stemOn[s] = !D.stemOn[s];
   buildStems();
-  scheduleRender();
+  changed();
 });
 $('stemRows').addEventListener('input', (e) => {
   const el = e.target as HTMLInputElement;
-  const s = el.dataset.stemgain as (typeof STEMS)[number] | undefined;
+  const s = el.dataset.stemgain;
   if (!s) return;
-  S.stemGain[s] = +el.value / 100;
-  scheduleRender();
+  D.stemGain[s] = +el.value / 100;
+  changed();
 });
 $('btnSplit').onclick = () => splitStems('quick').catch((e) => status(String(e)));
 $('btnSplitAi').onclick = () =>
-  splitStems('ai').catch((e) => {
+  splitStems('ai', $<HTMLInputElement>('sixStems').checked).catch((e) => {
     status(`AI split failed: ${e.message ?? e}`);
     void checkAi();
   });
 on('stemProgress', (p: number) => ($<HTMLProgressElement>('splitProg').value = p));
-on('stems', buildStems);
+on('stems', () => {
+  buildStems();
+  buildTabs();
+});
+on('ai', buildStems);
+on('chainEdited', buildStems);
 
-/* ---------- pads and flip order ---------- */
+/* ---------- pads, slice editor and flip order ---------- */
 const KEYS = '1234567890qwertyuiopasdfghjklzxcvbnm';
 let lastPad = -1;
 function buildPads() {
   lastPad = -1;
-  $('pads').innerHTML = S.slices
-    .map((_, i) => `<button class="pad" data-i="${i}">${i + 1}<small>${KEYS[i]?.toUpperCase() ?? ''}</small></button>`)
+  const r = S.result;
+  const slices = r?.slices ?? [];
+  $('pads').innerHTML = slices
+    .map((_, i) => {
+      const note = r?.notes[i] ?? '';
+      const cls = ['pad', sliceIsPlain(D.sliceFx[i]) ? '' : 'fx', i === S.selSlice ? 'sel' : ''].join(' ');
+      return `<button class="${cls}" data-i="${i}">${i + 1}<small>${KEYS[i]?.toUpperCase() ?? ''}${note ? ` ${note}` : ''}</small></button>`;
+    })
     .join('');
-  $('order').innerHTML = S.order
+  $('order').innerHTML = D.order
     .map((s, pos) => `<span class="chip ${s !== pos ? 'moved' : ''}" data-pos="${pos}">${s + 1}</span>`)
     .join('');
+  buildSliceEd();
+}
+const slCtls = [...document.querySelectorAll<HTMLInputElement>('[data-sl]')];
+const SL_FMT: Record<string, (v: number) => string> = {
+  semis: (v) => signed(v, 'st'),
+  length: (v) => `${Math.round(v * 100)}%`,
+  gain: (v) => signed(v, 'dB', 1),
+  repeat: (v) => (v > 1 ? `×${v}` : 'Off'),
+};
+function buildSliceEd() {
+  const i = S.selSlice;
+  $('sliceEd').hidden = i < 0 || !S.result;
+  if (i < 0) return;
+  const f: SliceFx = D.sliceFx[i] ?? SLICE_DEFAULT;
+  $('sliceTitle').textContent = `Slice ${i + 1}${S.result?.notes[i] ? `, ${S.result.notes[i]}` : ''}`;
+  for (const el of slCtls) {
+    const k = el.dataset.sl as keyof SliceFx;
+    const v = f[k];
+    if (el.type === 'checkbox') el.checked = !!v;
+    else el.value = el.dataset.log ? String(Math.round((1000 * Math.log((v as number) / 0.5)) / Math.log(4))) : String(v);
+    const out = el.parentElement?.querySelector('output');
+    if (out) out.textContent = SL_FMT[k]?.(v as number) ?? '';
+  }
+}
+for (const el of slCtls) {
+  el.addEventListener(el.type === 'checkbox' ? 'change' : 'input', () => {
+    if (S.selSlice < 0) return;
+    const f = sliceFx(S.selSlice);
+    const k = el.dataset.sl as keyof SliceFx;
+    if (el.type === 'checkbox') (f as any)[k] = el.checked;
+    else (f as any)[k] = el.dataset.log ? 0.5 * Math.pow(4, +el.value / 1000) : +el.value;
+    const out = el.parentElement?.querySelector('output');
+    if (out) out.textContent = SL_FMT[k]?.((f as any)[k]) ?? '';
+    changed();
+  });
+}
+$('sliceReset').onclick = () => {
+  delete D.sliceFx[S.selSlice];
+  changed();
+  buildPads();
+};
+$('sliceClose').onclick = () => {
+  S.selSlice = -1;
+  buildPads();
+  smpView.invalidate();
+};
+function selectSlice(i: number) {
+  S.selSlice = i;
+  buildPads();
+  smpView.invalidate();
 }
 $('pads').addEventListener('pointerdown', (e) => {
   const b = (e.target as HTMLElement).closest<HTMLElement>('.pad');
-  if (b) playSlice(+b.dataset.i!);
+  if (!b) return;
+  const i = +b.dataset.i!;
+  playSlice(i);
+  if (S.selSlice !== i) selectSlice(i);
 });
+on('selectSlice', () => buildPads());
+
 /* Rearranging the flip order: press a chip and slide it onto another. Done with pointer events
    so it works the same with a mouse and with a finger. A press without a slide plays the slice. */
 const orderEl = $('order');
@@ -334,40 +405,44 @@ orderEl.addEventListener('pointerup', (e) => {
   chipDrag = null;
   clearChipMarks();
   if (!d.moved) {
-    playSlice(S.order[d.pos]);
+    playSlice(D.order[d.pos]);
     return;
   }
   const chip = chipAt(e.clientX, e.clientY);
   if (!chip) return;
   const to = +chip.dataset.pos!;
   if (to === d.pos) return;
-  const [m] = S.order.splice(d.pos, 1);
-  S.order.splice(to, 0, m);
+  const [m] = D.order.splice(d.pos, 1);
+  D.order.splice(to, 0, m);
   orderChanged();
 });
 orderEl.addEventListener('pointercancel', () => {
   chipDrag = null;
   clearChipMarks();
 });
-function orderChanged() {
+function orderChanged(andPlay = false) {
+  changed();
   buildPads();
   refresh();
-  if (S.playing && S.playMode === 'flip') play('flip');
+  if (andPlay || (S.playing && S.playMode === 'flip')) play('flip');
 }
 $('btnShuffle').onclick = () => {
-  for (let i = S.order.length - 1; i > 0; i--) {
+  for (let i = D.order.length - 1; i > 0; i--) {
     const j = Math.floor(Math.random() * (i + 1));
-    [S.order[i], S.order[j]] = [S.order[j], S.order[i]];
+    [D.order[i], D.order[j]] = [D.order[j], D.order[i]];
   }
-  orderChanged();
-  play('flip');
+  orderChanged(true);
+};
+$('btnSmart').onclick = () => {
+  smartShuffle();
+  orderChanged(true);
 };
 $('btnRevOrder').onclick = () => {
-  S.order.reverse();
+  D.order.reverse();
   orderChanged();
 };
 $('btnResetOrder').onclick = () => {
-  S.order = S.slices.map((_, i) => i);
+  D.order = (S.result?.slices ?? []).map((_, i) => i);
   orderChanged();
 };
 
@@ -383,12 +458,32 @@ $('modeFlip').onclick = () => {
   S.playing ? play('flip') : refresh();
 };
 $('btnSurprise').onclick = () => surprise().catch((e) => status(String(e)));
+$('btnEvolve').onclick = () => evolve().catch((e) => status(String(e)));
+$<HTMLInputElement>('seed').addEventListener('change', (e) => {
+  const v = Math.floor(+(e.target as HTMLInputElement).value);
+  if (v >= 0) surprise(v).catch((err) => status(String(err)));
+});
+$('btnUndo').onclick = undo;
+$('btnRedo').onclick = redo;
+$('slotA').onclick = (e) => slot(0, (e as MouseEvent).shiftKey);
+$('slotB').onclick = (e) => slot(1, (e as MouseEvent).shiftKey);
+on('history', refresh);
 
 window.addEventListener('keydown', (e) => {
   const t = e.target as HTMLElement;
-  if (t instanceof HTMLSelectElement) return;
-  if (t instanceof HTMLInputElement && t.type !== 'range' && t.type !== 'checkbox') return;
-  if (e.ctrlKey || e.metaKey || e.altKey || !S.rendered) return;
+  const typing = t instanceof HTMLSelectElement || (t instanceof HTMLInputElement && t.type !== 'range' && t.type !== 'checkbox');
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && !typing) {
+    const k = e.key.toLowerCase();
+    if (k === 'z' && !e.shiftKey) {
+      e.preventDefault();
+      undo();
+    } else if ((k === 'z' && e.shiftKey) || k === 'y') {
+      e.preventDefault();
+      redo();
+    }
+    return;
+  }
+  if (typing || e.ctrlKey || e.metaKey || e.altKey || !S.result) return;
   if (e.code === 'Space') {
     e.preventDefault();
     if (t instanceof HTMLButtonElement) t.blur();
@@ -397,44 +492,16 @@ window.addEventListener('keydown', (e) => {
   }
   if (e.repeat) return;
   const i = KEYS.indexOf(e.key.toLowerCase());
-  if (i >= 0 && i < S.slices.length) playSlice(i);
+  if (i >= 0 && i < S.result.slices.length) {
+    playSlice(i);
+    if (S.selSlice >= 0) selectSlice(i);
+  }
 });
 
-/* ---------- pitch / filters reset ---------- */
-$('btnPitchReset').onclick = () => {
-  Object.assign(P, { semis: 0, cents: 0, tempo: 1, linked: false, reverse: false });
-  scheduleRender();
-  refresh();
-};
-$('btnFxReset').onclick = () => {
-  const d = DEFAULTS;
-  Object.assign(P, {
-    hp: d.hp,
-    lp: d.lp,
-    res: d.res,
-    drive: d.drive,
-    crush: d.crush,
-    reverb: d.reverb,
-    gain: d.gain,
-    fadeIn: d.fadeIn,
-    fadeOut: d.fadeOut,
-  });
-  updateFx();
-  scheduleRender();
-  refresh();
-};
-
 /* ---------- beat match ---------- */
-function setSongBpm(v: number) {
-  if (!S.analysis || !isFinite(v) || v < 30 || v > 300) return;
-  S.analysis.bpm = Math.round(v * 10) / 10;
-  srcView.invalidate();
-  if (P.chopMode === 'beat') recomputeSlices();
-  refresh();
-}
-$<HTMLInputElement>('songBpm').addEventListener('change', (e) => setSongBpm(+(e.target as HTMLInputElement).value));
-$('bpmHalf').onclick = () => S.analysis && setSongBpm(S.analysis.bpm / 2);
-$('bpmDouble').onclick = () => S.analysis && setSongBpm(S.analysis.bpm * 2);
+$<HTMLInputElement>('songBpm').addEventListener('change', (e) => void setSongBpm(+(e.target as HTMLInputElement).value));
+$('bpmHalf').onclick = () => S.analysis && void setSongBpm(S.analysis.bpm / 2);
+$('bpmDouble').onclick = () => S.analysis && void setSongBpm(S.analysis.bpm * 2);
 
 let taps: number[] = [];
 $('btnTap').onclick = () => {
@@ -444,7 +511,9 @@ $('btnTap').onclick = () => {
   taps = taps.slice(-7);
   if (taps.length >= 3) {
     const avg = (taps[taps.length - 1] - taps[0]) / (taps.length - 1);
-    apply('targetBpm', Math.round(600000 / avg) / 10);
+    P.targetBpm = Math.round(600000 / avg) / 10;
+    S.targetTouched = true;
+    refresh();
   }
 };
 $('btnDrum').onclick = () => $('drumInput').click();
@@ -453,15 +522,18 @@ $<HTMLInputElement>('drumInput').onchange = (e) => {
   if (f) void loadDrums(f);
   (e.target as HTMLInputElement).value = '';
 };
+$<HTMLInputElement>('corpusInput').onchange = (e) => {
+  const f = (e.target as HTMLInputElement).files?.[0];
+  if (f) void loadCorpus(f);
+  (e.target as HTMLInputElement).value = '';
+};
 on('drum', refresh);
 $('btnMatch').onclick = () => {
-  P.linked = false;
   if (!matchTempo()) status('Set the song tempo and your drum tempo first.');
   else status('');
   refresh();
 };
 $('btnFit').onclick = () => {
-  P.linked = false;
   if (!fitBars())
     status(`That selection is too far from ${P.bars} bar${P.bars > 1 ? 's' : ''} at ${P.targetBpm} BPM. Change the selection or the bar count.`);
   else status('');
@@ -484,14 +556,14 @@ $('btnFindLoop').onclick = () => (findLoop('near') ? status('') : noLoop());
 $('btnOtherLoop').onclick = () => (findLoop('any') ? status('') : noLoop());
 $('btnPrev').onclick = () => {
   const T = beatLen() || 0.25;
-  setRegion(P.start - T, P.end - T);
+  setRegion(D.start - T, D.end - T);
 };
 $('btnNext').onclick = () => {
   const T = beatLen() || 0.25;
-  setRegion(P.start + T, P.end + T);
+  setRegion(D.start + T, D.end + T);
 };
-$('btnHalf').onclick = () => setRegion(P.start, P.start + (P.end - P.start) / 2);
-$('btnDouble').onclick = () => setRegion(P.start, P.start + (P.end - P.start) * 2);
+$('btnHalf').onclick = () => setRegion(D.start, D.start + (D.end - D.start) / 2);
+$('btnDouble').onclick = () => setRegion(D.start, D.start + (D.end - D.start) * 2);
 $('btnZoomSel').onclick = () => srcView.zoomSel();
 $('btnZoomAll').onclick = () => srcView.zoomAll();
 
@@ -500,7 +572,7 @@ $<HTMLInputElement>('crateName').addEventListener('input', () => (nameTouched = 
 function buildCrate() {
   $('crateList').innerHTML = crate
     .map((c) => {
-      const extras = [`${(c.bodyLen / c.sr).toFixed(2)} s`, `${c.slices.length} slices`];
+      const extras = [`${(c.full[0].length / c.sr).toFixed(2)} s`, `${c.slices.length} slices`];
       if (c.flip) extras.push('flip');
       if (c.stems) extras.push(`${Object.keys(c.stems).length} stems`);
       return `<li><span class="nm">${esc(c.name)}</span><span class="meta">${extras.join(', ')}</span>
@@ -606,10 +678,12 @@ on('source', () => {
   smpView.invalidate();
   buildStems();
   buildPads();
+  setTarget('main');
   refresh();
 });
 on('analysis', () => {
   srcView.zoomSel();
+  srcView.invalidate();
   refresh();
 });
 on('region', () => {
@@ -618,16 +692,15 @@ on('region', () => {
 });
 on('rendered', () => {
   smpView.invalidate();
-  refresh();
-});
-on('slices', () => {
   buildPads();
-  needDraw = true;
   refresh();
 });
-on('params', () => {
-  updateFx();
+on('rendering', refresh);
+on('doc', () => {
+  buildStems();
+  buildPads();
   refresh();
+  needDraw = true;
 });
 on('play', () => {
   needDraw = true;
@@ -641,9 +714,11 @@ function frame() {
     srcView.draw(head);
     smpView.draw(head);
     let idx = -1;
-    if (head >= 0) {
+    if (head >= 0 && S.result) {
       const pos = head * ctx.sampleRate;
-      for (let i = 0; i < S.slices.length; i++) if (S.slices[i] <= pos) idx = i;
+      S.result.slices.forEach((s, i) => {
+        if (s <= pos) idx = i;
+      });
     }
     if (idx !== lastPad) {
       const pads = $('pads').children;
@@ -657,8 +732,9 @@ function frame() {
 requestAnimationFrame(frame);
 refresh();
 buildCrate();
+buildChain();
 void checkAi();
-// the AI splitter may be started after the app is already open
+// the AI helper may be started after the app is already open
 window.addEventListener('focus', () => void checkAi());
 
 /* ---------- phones and tablets ---------- */
@@ -680,7 +756,7 @@ if (isMobile) {
   $('dropNote').textContent =
     'WAV, MP3, FLAC, OGG or M4A, from your files. Everything is processed on this device; nothing is uploaded.';
   $('waveHint').textContent = 'Drag to select. Drag an edge to resize. Pinch with two fingers to zoom and slide.';
-  $('padNote').textContent = 'Tap a pad to hear a slice. Drag a marker on the sample to move a cut.';
+  $('padNote').textContent = 'Tap a pad to hear and select a slice. Drag a marker on the sample to move a cut.';
   $('orderNote').textContent = 'Press a chip and slide it onto another to rearrange, then play Flip.';
 }
 // iPhones and iPads have no install button to offer, so explain the two taps it takes.
@@ -717,4 +793,3 @@ $('btnInstall').onclick = async () => {
   $('btnInstall').hidden = true;
 };
 window.addEventListener('appinstalled', () => ($('btnInstall').hidden = true));
-void emit;

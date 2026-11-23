@@ -1,4 +1,4 @@
-import { P, S, ctx, emit, playSlice, recomputeSlices, setRegion, snapTime } from './engine';
+import { D, S, ctx, emit, moveCut, playSlice, setRegion, snapTime } from './engine';
 
 const css = (name: string) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
@@ -15,13 +15,7 @@ function fit(c: HTMLCanvasElement): boolean {
   return false;
 }
 
-/** Draw min/max columns for samples [a, b) spread over the canvas width. */
-function drawColumns(
-  g: CanvasRenderingContext2D,
-  w: number,
-  h: number,
-  range: (x: number) => [number, number],
-) {
+function drawColumns(g: CanvasRenderingContext2D, w: number, h: number, range: (x: number) => [number, number]) {
   const mid = h / 2;
   const amp = h * 0.46;
   g.beginPath();
@@ -92,8 +86,8 @@ export class SourceView {
     this.invalidate();
   }
   zoomSel() {
-    const pad = (P.end - P.start) * 0.6;
-    this.setView(P.start - pad, P.end + pad);
+    const pad = (D.end - D.start) * 0.6;
+    this.setView(D.start - pad, D.end + pad);
   }
   private setView(a: number, b: number) {
     const d = S.source?.duration ?? 1;
@@ -118,8 +112,8 @@ export class SourceView {
   private hit(x: number, shift: boolean, touch = false): 'l' | 'r' | 'move' | 'new' {
     // a fingertip needs a wider grab zone than a mouse pointer
     const d = (window.devicePixelRatio || 1) * (touch ? 20 : 7);
-    const xs = this.t2x(P.start);
-    const xe = this.t2x(P.end);
+    const xs = this.t2x(D.start);
+    const xe = this.t2x(D.end);
     if (shift) return 'new';
     const ds = Math.abs(x - xs);
     const de = Math.abs(x - xe);
@@ -135,19 +129,18 @@ export class SourceView {
     this.pts.set(e.pointerId, x);
     if (this.pts.size === 2) {
       // a second finger means zoom, so undo whatever the first finger had started to do
-      if (this.drag) setRegion(this.drag.a0, this.drag.b0);
+      if (this.drag) setRegion(this.drag.a0, this.drag.b0, false);
       this.drag = null;
       const [x1, x2] = [...this.pts.values()];
       this.pinch = { d0: Math.max(1, Math.abs(x1 - x2)), span0: this.ve - this.vs, tMid: this.x2t((x1 + x2) / 2) };
       return;
     }
     if (this.pts.size > 2) return;
-    const kind = this.hit(x, e.shiftKey, e.pointerType === 'touch');
-    this.drag = { kind, anchor: this.x2t(x), a0: P.start, b0: P.end };
+    this.drag = { kind: this.hit(x, e.shiftKey, e.pointerType === 'touch'), anchor: this.x2t(x), a0: D.start, b0: D.end };
   }
-
   private up(e: PointerEvent) {
     this.pts.delete(e.pointerId);
+    if (this.drag && (this.drag.a0 !== D.start || this.drag.b0 !== D.end)) setRegion(D.start, D.end);
     this.drag = null;
     if (this.pts.size < 2) this.pinch = null;
   }
@@ -170,20 +163,15 @@ export class SourceView {
     }
     const t = Math.max(0, Math.min(S.source.duration, this.x2t(x)));
     const d = this.drag;
-    if (d.kind === 'l') {
-      const a = Math.min(snapTime(t), P.end - 0.02);
-      P.start = Math.max(0, a);
-      setRegion(P.start, P.end);
-    } else if (d.kind === 'r') {
-      const b = Math.max(snapTime(t), P.start + 0.02);
-      setRegion(P.start, Math.min(S.source.duration, b));
-    } else if (d.kind === 'move') {
+    if (d.kind === 'l') setRegion(Math.max(0, Math.min(snapTime(t), D.end - 0.02)), D.end, false);
+    else if (d.kind === 'r') setRegion(D.start, Math.min(S.source.duration, Math.max(snapTime(t), D.start + 0.02)), false);
+    else if (d.kind === 'move') {
       const a = snapTime(d.a0 + (t - d.anchor));
-      setRegion(a, a + (d.b0 - d.a0));
+      setRegion(a, a + (d.b0 - d.a0), false);
     } else {
       const a = snapTime(Math.min(d.anchor, t));
       const b = snapTime(Math.max(d.anchor, t));
-      if (b - a >= 0.02) setRegion(a, b);
+      if (b - a >= 0.02) setRegion(a, b, false);
     }
   }
 
@@ -212,6 +200,7 @@ export class SourceView {
     if (!src) return;
     const sr = ctx.sampleRate;
     const an = S.analysis;
+    const d = window.devicePixelRatio || 1;
     if (an && an.bpm > 0) {
       const T = 60 / an.bpm;
       const pxBeat = (T / (this.ve - this.vs)) * w;
@@ -252,6 +241,23 @@ export class SourceView {
       }
       return lo > hi ? [0, 0] : [lo, hi];
     });
+    // chord names along the top
+    if (an?.chords.length) {
+      g.font = `${10 * d}px 'DM Mono', monospace`;
+      g.textBaseline = 'top';
+      let lastX = -1e9;
+      for (const c of an.chords) {
+        if (c.t1 < this.vs || c.t0 > this.ve) continue;
+        const x = Math.max(0, this.t2x(c.t0));
+        if (x - lastX < 34 * d) continue;
+        g.fillStyle = 'rgba(17,48,44,0.75)';
+        const tw = g.measureText(c.name).width;
+        g.fillRect(x, 2 * d, tw + 6 * d, 13 * d);
+        g.fillStyle = '#f2d27a';
+        g.fillText(c.name, x + 3 * d, 4 * d);
+        lastX = x;
+      }
+    }
   }
 
   draw(head: number) {
@@ -264,8 +270,8 @@ export class SourceView {
     const { width: w, height: h } = this.c;
     g.drawImage(this.stat, 0, 0);
     if (!S.source) return;
-    const xs = this.t2x(P.start);
-    const xe = this.t2x(P.end);
+    const xs = this.t2x(D.start);
+    const xe = this.t2x(D.end);
     g.fillStyle = 'rgba(8,24,22,0.62)';
     g.fillRect(0, 0, Math.max(0, xs), h);
     g.fillRect(xe, 0, Math.max(0, w - xe), h);
@@ -274,10 +280,9 @@ export class SourceView {
     g.fillRect(xs - d, 0, 2 * d, h);
     g.fillRect(xe - d, 0, 2 * d, h);
     g.fillRect(xs, 0, xe - xs, 2 * d);
-    if (head >= 0 && S.rendered) {
-      let f = head / (S.rendered[0].length / ctx.sampleRate);
-      if (P.reverse) f = 1 - f;
-      const x = this.t2x(P.start + f * (P.end - P.start));
+    if (head >= 0 && S.result) {
+      const f = head / (S.result.L.length / ctx.sampleRate);
+      const x = this.t2x(D.start + f * (D.end - D.start));
       g.fillStyle = '#fff';
       g.fillRect(x, 0, d, h);
     }
@@ -290,13 +295,14 @@ export class SampleView {
   private stat = document.createElement('canvas');
   private dirty = true;
   private dragMarker = -1;
+  private dragPos = 0;
 
   constructor(private c: HTMLCanvasElement) {
     this.g = c.getContext('2d')!;
     new ResizeObserver(() => this.invalidate()).observe(c);
     c.addEventListener('pointerdown', (e) => this.down(e));
     c.addEventListener('pointermove', (e) => this.move(e));
-    c.addEventListener('pointerup', () => (this.dragMarker = -1));
+    c.addEventListener('pointerup', () => this.up());
     c.addEventListener('pointercancel', () => (this.dragMarker = -1));
   }
   invalidate() {
@@ -304,7 +310,7 @@ export class SampleView {
     emit('draw');
   }
   private n() {
-    return S.rendered ? S.rendered[0].length : 1;
+    return S.result ? S.result.L.length : 1;
   }
   private px(e: PointerEvent) {
     const r = this.c.getBoundingClientRect();
@@ -312,13 +318,14 @@ export class SampleView {
   }
   private markerAt(x: number, touch = false): number {
     const w = this.c.width;
+    const sl = S.result?.slices ?? [];
     // wider grab zone for fingers, but never more than a third of a slice so the slices stay tappable
     let d = (window.devicePixelRatio || 1) * (touch ? 16 : 6);
-    if (touch) d = Math.max((window.devicePixelRatio || 1) * 6, Math.min(d, w / S.slices.length / 3));
+    if (touch) d = Math.max((window.devicePixelRatio || 1) * 6, Math.min(d, w / Math.max(1, sl.length) / 3));
     let best = -1;
     let bestD = d;
-    for (let i = 1; i < S.slices.length; i++) {
-      const dist = Math.abs((S.slices[i] / this.n()) * w - x);
+    for (let i = 1; i < sl.length; i++) {
+      const dist = Math.abs((sl[i] / this.n()) * w - x);
       if (dist < bestD) {
         bestD = dist;
         best = i;
@@ -327,17 +334,22 @@ export class SampleView {
     return best;
   }
   private down(e: PointerEvent) {
-    if (!S.rendered) return;
+    if (!S.result) return;
     const x = this.px(e);
     const m = this.markerAt(x, e.pointerType === 'touch');
     if (m > 0) {
       this.dragMarker = m;
+      this.dragPos = S.result.slices[m];
       this.c.setPointerCapture(e.pointerId);
       return;
     }
     const pos = (x / this.c.width) * this.n();
     let idx = 0;
-    for (let i = 0; i < S.slices.length; i++) if (S.slices[i] <= pos) idx = i;
+    S.result.slices.forEach((s, i) => {
+      if (s <= pos) idx = i;
+    });
+    S.selSlice = idx;
+    emit('selectSlice');
     playSlice(idx);
   }
   private move(e: PointerEvent) {
@@ -346,16 +358,16 @@ export class SampleView {
       this.c.style.cursor = this.markerAt(x) > 0 ? 'ew-resize' : 'pointer';
       return;
     }
+    const sl = S.result!.slices;
     const i = this.dragMarker;
-    const n = this.n();
-    const min = S.slices[i - 1] + 64;
-    const max = (i + 1 < S.slices.length ? S.slices[i + 1] : n) - 64;
-    S.slices[i] = Math.round(Math.max(min, Math.min(max, (x / this.c.width) * n)));
-    if (P.chopMode !== 'manual') {
-      P.chopMode = 'manual';
-      emit('params');
-    }
+    const lo = sl[i - 1] + 64;
+    const hi = (i + 1 < sl.length ? sl[i + 1] : this.n()) - 64;
+    this.dragPos = Math.round(Math.max(lo, Math.min(hi, (x / this.c.width) * this.n())));
     emit('draw');
+  }
+  private up() {
+    if (this.dragMarker > 0) moveCut(this.dragMarker, this.dragPos);
+    this.dragMarker = -1;
   }
 
   private drawStatic() {
@@ -365,9 +377,9 @@ export class SampleView {
     const g = this.stat.getContext('2d')!;
     g.fillStyle = css('--lcd');
     g.fillRect(0, 0, w, h);
-    const r = S.rendered;
+    const r = S.result;
     if (!r) return;
-    const n = r[0].length;
+    const n = r.L.length;
     const spp = n / w;
     g.fillStyle = css('--lcd-wave');
     drawColumns(g, w, h, (x) => {
@@ -377,7 +389,7 @@ export class SampleView {
       let lo = 1;
       let hi = -1;
       for (let i = a; i < b; i += step) {
-        const v = 0.5 * (r[0][i] + r[1][i]);
+        const v = 0.5 * (r.L[i] + r.R[i]);
         if (v < lo) lo = v;
         if (v > hi) hi = v;
       }
@@ -394,24 +406,33 @@ export class SampleView {
     const g = this.g;
     const { width: w, height: h } = this.c;
     g.drawImage(this.stat, 0, 0);
-    if (!S.rendered) return;
+    const r = S.result;
+    if (!r) return;
     const n = this.n();
     const d = window.devicePixelRatio || 1;
     const sr = ctx.sampleRate;
+    const sl = r.slices.map((s, i) => (i === this.dragMarker ? this.dragPos : s));
+    const span = (i: number): [number, number] => [(sl[i] / n) * w, ((i + 1 < sl.length ? sl[i + 1] : n) / n) * w];
+    if (S.selSlice >= 0 && S.selSlice < sl.length) {
+      const [a, b] = span(S.selSlice);
+      g.fillStyle = 'rgba(242,210,122,0.18)';
+      g.fillRect(a, 0, b - a, h);
+    }
     if (head >= 0) {
       const pos = head * sr;
       let idx = 0;
-      for (let i = 0; i < S.slices.length; i++) if (S.slices[i] <= pos) idx = i;
-      const a = (S.slices[idx] / n) * w;
-      const b = ((idx + 1 < S.slices.length ? S.slices[idx + 1] : n) / n) * w;
+      sl.forEach((s, i) => {
+        if (s <= pos) idx = i;
+      });
+      const [a, b] = span(idx);
       g.fillStyle = 'rgba(43,80,200,0.35)';
       g.fillRect(a, 0, b - a, h);
     }
     g.font = `${11 * d}px 'DM Mono', monospace`;
     g.textBaseline = 'top';
-    const showNum = w / S.slices.length > 16 * d;
-    for (let i = 0; i < S.slices.length; i++) {
-      const x = Math.round((S.slices[i] / n) * w);
+    const showNum = w / sl.length > 16 * d;
+    for (let i = 0; i < sl.length; i++) {
+      const x = Math.round((sl[i] / n) * w);
       if (i > 0) {
         g.fillStyle = '#8fa8ff';
         g.fillRect(x, 0, d, h);
@@ -427,8 +448,4 @@ export class SampleView {
       g.fillRect((head * sr * w) / n, 0, d, h);
     }
   }
-}
-
-export function commitManualSlices() {
-  recomputeSlices();
 }

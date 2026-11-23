@@ -256,3 +256,247 @@ export function transposeKey(key: string, semis: number): string {
   const j = (((i + Math.round(semis)) % 12) + 12) % 12;
   return `${NOTE[j]} ${mode}`;
 }
+
+/* ---------------- chords ---------------- */
+
+export interface ChordSpan {
+  t0: number;
+  t1: number;
+  root: number;
+  minor: boolean;
+  name: string;
+}
+
+/** One major or minor triad per half bar, or nothing where no chord is clear. */
+export function detectChords(mono: Float32Array, sr: number, bpm: number, barOffset: number): ChordSpan[] {
+  if (!bpm) return [];
+  const N = 8192;
+  const fft = new FFT(N);
+  const win = new Float64Array(N);
+  for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / N);
+  const k0 = Math.ceil((60 * N) / sr);
+  const k1 = Math.floor((2000 * N) / sr);
+  const pc = new Int8Array(k1 + 1);
+  for (let k = k0; k <= k1; k++) pc[k] = (((Math.round(69 + 12 * Math.log2((k * sr) / N / 440)) % 12) + 12) % 12);
+  const re = new Float64Array(N);
+  const im = new Float64Array(N);
+  const seg = (2 * 60) / bpm;
+  const dur = mono.length / sr;
+  let t = barOffset - Math.floor(barOffset / seg) * seg;
+  const out: ChordSpan[] = [];
+  const raw: (ChordSpan | null)[] = [];
+  const starts: number[] = [];
+  if (t > 0.05) starts.push(0);
+  for (; t < dur; t += seg) starts.push(t);
+  for (let s = 0; s < starts.length; s++) {
+    const a = starts[s];
+    const b = Math.min(dur, s + 1 < starts.length ? starts[s + 1] : dur);
+    const chroma = new Float64Array(12);
+    for (const frac of [0.2, 0.5, 0.8]) {
+      const c = Math.round((a + (b - a) * frac) * sr) - N / 2;
+      for (let i = 0; i < N; i++) {
+        const j = c + i;
+        re[i] = j >= 0 && j < mono.length ? mono[j] * win[i] : 0;
+        im[i] = 0;
+      }
+      fft.transform(re, im);
+      for (let k = k0; k <= k1; k++) chroma[pc[k]] += Math.sqrt(re[k] * re[k] + im[k] * im[k]);
+    }
+    let norm = 0;
+    for (let i = 0; i < 12; i++) norm += chroma[i] * chroma[i];
+    norm = Math.sqrt(norm);
+    if (norm < 1e-3) {
+      raw.push(null);
+      continue;
+    }
+    let best: ChordSpan | null = null;
+    let bv = 0;
+    for (let r = 0; r < 12; r++) {
+      for (const minor of [false, true]) {
+        const tones = [r, (r + (minor ? 3 : 4)) % 12, (r + 7) % 12];
+        const v = (chroma[tones[0]] * 1 + chroma[tones[1]] * 0.85 + chroma[tones[2]] * 0.85) / (norm * Math.sqrt(1 + 0.85 * 0.85 * 2));
+        if (v > bv) {
+          bv = v;
+          best = { t0: a, t1: b, root: r, minor, name: `${NOTE[r]}${minor ? 'm' : ''}` };
+        }
+      }
+    }
+    raw.push(bv > 0.62 ? best : null);
+  }
+  for (const c of raw) {
+    if (!c) continue;
+    const last = out[out.length - 1];
+    if (last && last.name === c.name && Math.abs(last.t1 - c.t0) < 0.01) last.t1 = c.t1;
+    else out.push({ ...c });
+  }
+  return out;
+}
+
+/* ---------------- note of a slice ---------------- */
+
+export function noteName(midi: number): string {
+  return `${NOTE[((midi % 12) + 12) % 12]}${Math.floor(midi / 12) - 1}`;
+}
+
+/** YIN pitch estimate in Hz, or 0 when the sound has no clear pitch. */
+export function yinPitch(x: Float32Array, sr: number): number {
+  const W = 2048;
+  const tmax = Math.min(W >> 1, Math.floor(sr / 50));
+  const tmin = Math.max(2, Math.floor(sr / 1500));
+  if (x.length < W + tmax) return 0;
+  const start = Math.max(0, Math.floor(x.length * 0.25 - W / 2));
+  const d = new Float64Array(tmax + 1);
+  let energy = 0;
+  for (let j = 0; j < W; j++) energy += x[start + j] * x[start + j];
+  if (energy / W < 1e-6) return 0;
+  for (let tau = 1; tau <= tmax; tau++) {
+    let s = 0;
+    for (let j = 0; j < W - tmax; j++) {
+      const v = x[start + j] - x[start + j + tau];
+      s += v * v;
+    }
+    d[tau] = s;
+  }
+  let run = 0;
+  const cm = new Float64Array(tmax + 1);
+  cm[0] = 1;
+  for (let tau = 1; tau <= tmax; tau++) {
+    run += d[tau];
+    cm[tau] = run > 0 ? (d[tau] * tau) / run : 1;
+  }
+  for (let tau = tmin; tau < tmax; tau++) {
+    if (cm[tau] < 0.15) {
+      while (tau + 1 < tmax && cm[tau + 1] < cm[tau]) tau++;
+      const a = cm[tau - 1];
+      const b = cm[tau];
+      const c = cm[tau + 1];
+      const den = a - 2 * b + c;
+      const shift = den !== 0 ? (0.5 * (a - c)) / den : 0;
+      return sr / (tau + shift);
+    }
+  }
+  return 0;
+}
+
+/* ---------------- how far a sample has moved from its source ---------------- */
+
+export interface Profile {
+  shape: Float32Array[];
+  chroma: Float64Array;
+  onset: Float32Array;
+}
+
+export function profile(L: Float32Array, R: Float32Array, sr: number): Profile {
+  const mono = monoMix(L, R);
+  const N = 2048;
+  const fft = new FFT(N);
+  const win = new Float64Array(N);
+  for (let i = 0; i < N; i++) win[i] = 0.5 - 0.5 * Math.cos((2 * Math.PI * i) / N);
+  const NB = 16;
+  const band = new Int8Array(N / 2).fill(-1);
+  const pc = new Int8Array(N / 2).fill(-1);
+  for (let k = 1; k < N / 2; k++) {
+    const f = (k * sr) / N;
+    if (f >= 60 && f < 16000) band[k] = Math.floor((Math.log(f / 60) / Math.log(16000 / 60)) * NB);
+    if (f >= 80 && f <= 4000) pc[k] = (((Math.round(69 + 12 * Math.log2(f / 440)) % 12) + 12) % 12);
+  }
+  const re = new Float64Array(N);
+  const im = new Float64Array(N);
+  const shape: Float32Array[] = [];
+  const chroma = new Float64Array(12);
+  const F = 32;
+  for (let f = 0; f < F; f++) {
+    const c = Math.round(((f + 0.5) / F) * mono.length) - N / 2;
+    for (let i = 0; i < N; i++) {
+      const j = c + i;
+      re[i] = j >= 0 && j < mono.length ? mono[j] * win[i] : 0;
+      im[i] = 0;
+    }
+    fft.transform(re, im);
+    const e = new Float32Array(NB);
+    for (let k = 1; k < N / 2; k++) {
+      const pw = re[k] * re[k] + im[k] * im[k];
+      if (band[k] >= 0) e[band[k]] += pw;
+      if (pc[k] >= 0) chroma[pc[k]] += Math.sqrt(pw);
+    }
+    let mean = 0;
+    let top = -Infinity;
+    for (let b = 0; b < NB; b++) {
+      e[b] = Math.log(e[b] + 1e-10);
+      top = Math.max(top, e[b]);
+    }
+    // bands more than about 40 dB below the loudest one are treated as silence, so faint noise does not count
+    for (let b = 0; b < NB; b++) {
+      e[b] = Math.max(e[b], top - 9);
+      mean += e[b] / NB;
+    }
+    for (let b = 0; b < NB; b++) e[b] -= mean;
+    shape.push(e);
+  }
+  const env = onsetEnvelope(mono, sr).env;
+  const onset = new Float32Array(64);
+  for (let i = 0; i < 64; i++) {
+    const a = Math.floor((i / 64) * env.length);
+    const b = Math.max(a + 1, Math.floor(((i + 1) / 64) * env.length));
+    for (let j = a; j < b && j < env.length; j++) onset[i] = Math.max(onset[i], env[j]);
+  }
+  return { shape, chroma, onset };
+}
+
+const cos = (a: ArrayLike<number>, b: ArrayLike<number>) => {
+  let s = 0;
+  let x = 0;
+  let y = 0;
+  for (let i = 0; i < a.length; i++) {
+    s += a[i] * b[i];
+    x += a[i] * a[i];
+    y += b[i] * b[i];
+  }
+  return x > 0 && y > 0 ? s / Math.sqrt(x * y) : 0;
+};
+const clamp01 = (v: number) => Math.max(0, Math.min(1, v));
+
+export interface Meter {
+  changed: number;
+  timbre: number;
+  harmony: number;
+  rhythm: number;
+}
+
+/** 0 = identical to the source, 1 = nothing in common. */
+export function compareProfiles(a: Profile, b: Profile): Meter {
+  // tone: average difference between the spectral shapes, frame by frame, in log units
+  let dsum = 0;
+  let cnt = 0;
+  for (let f = 0; f < a.shape.length; f++) {
+    for (let k = 0; k < a.shape[f].length; k++) {
+      dsum += Math.abs(a.shape[f][k] - b.shape[f][k]);
+      cnt++;
+    }
+  }
+  const t = 1 - dsum / Math.max(1, cnt) / 3.5;
+  const h = cos(a.chroma, b.chroma);
+  const mean = (v: Float32Array) => v.reduce((s, x) => s + x, 0) / v.length;
+  let r = 0;
+  const ma = mean(a.onset);
+  const mb = mean(b.onset);
+  for (let lag = -2; lag <= 2; lag++) {
+    let s = 0;
+    let x = 0;
+    let y = 0;
+    for (let i = 0; i < 64; i++) {
+      const j = i + lag;
+      if (j < 0 || j >= 64) continue;
+      const u = a.onset[i] - ma;
+      const v = b.onset[j] - mb;
+      s += u * v;
+      x += u * u;
+      y += v * v;
+    }
+    if (x > 0 && y > 0) r = Math.max(r, s / Math.sqrt(x * y));
+  }
+  const timbre = clamp01(t);
+  const harmony = clamp01((h - 0.55) / 0.45);
+  const rhythm = clamp01(r);
+  return { changed: clamp01(1 - (0.45 * timbre + 0.3 * harmony + 0.25 * rhythm)), timbre: 1 - timbre, harmony: 1 - harmony, rhythm: 1 - rhythm };
+}
